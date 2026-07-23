@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Star Smash</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #111; display: flex; justify-content: center; align-items: center; min-height: 100vh; font-family: monospace; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@4.2.1/dist/phaser.min.js"></script>
+  <script>
+const GAME_W = 800;
+const GAME_H = 600;
+const STOCKS = 3;
+
+const MOVE_SPEED = 200;
+const JUMP_VELOCITY = -420;
+const AIR_JUMP_VELOCITY = -380;
+
+const THROW_COOLDOWN_MS = 700;
+const THROW_SPEED = 380;
+const THROW_ARC = -280;
+const THROW_UP_BONUS = -140;
+const THROW_DOWN_BONUS = 160;
+const STAR_DAMAGE = 10;
+const STAR_LIFETIME_MS = 2500;
+
+const KNOCKBACK_BASE = 180;
+const KNOCKBACK_SCALE = 4.2;
+const HITSTUN_MS = 220;
+
+const RESPAWN_INVULN_MS = 1500;
+const BLAST_MARGIN = 80;
+const DROP_HOLD_MS = 250;
+
+const config = {
+  type: Phaser.AUTO,
+  width: GAME_W,
+  height: GAME_H,
+  backgroundColor: '#87ceeb',
+  physics: {
+    default: 'arcade',
+    arcade: {
+      gravity: { y: 900 },
+      debug: false
+    }
+  },
+  scene: { preload, create, update }
+};
+
+const game = new Phaser.Game(config);
+
+function preload() {
+  this.load.image('sky', 'assets/sky.png');
+  this.load.image('ground', 'assets/platform.png');
+  this.load.image('star', 'assets/star.png');
+  this.load.spritesheet('dude', 'assets/dude.png', { frameWidth: 32, frameHeight: 48 });
+}
+
+function createAnimations() {
+  if (!this.anims.exists('dude-left')) {
+    this.anims.create({ key: 'dude-left', frames: this.anims.generateFrameNumbers('dude', { start: 0, end: 3 }), frameRate: 10, repeat: -1 });
+    this.anims.create({ key: 'dude-turn', frames: [{ key: 'dude', frame: 4 }], frameRate: 20 });
+    this.anims.create({ key: 'dude-right', frames: this.anims.generateFrameNumbers('dude', { start: 5, end: 8 }), frameRate: 10, repeat: -1 });
+  }
+}
+
+function createStage() {
+  this.hardPlatforms = this.physics.add.staticGroup();
+  this.softPlatforms = this.physics.add.staticGroup();
+
+  const main = this.hardPlatforms.create(400, 470, 'ground').setScale(2.2, 1).refreshBody();
+  main.setDepth(5);
+
+  this.softPlatforms.create(150, 330, 'ground').setScale(0.95, 0.5).refreshBody().setDepth(5);
+  this.softPlatforms.create(650, 330, 'ground').setScale(0.95, 0.5).refreshBody().setDepth(5);
+  this.softPlatforms.create(400, 230, 'ground').setScale(0.85, 0.5).refreshBody().setDepth(5);
+
+  this.add.image(GAME_W / 2, GAME_H / 2, 'sky').setDisplaySize(GAME_W, GAME_H).setDepth(0);
+}
+
+function bindKeys(scene, map) {
+  const keys = {};
+  for (const [action, code] of Object.entries(map)) {
+    keys[action] = scene.input.keyboard.addKey(code);
+  }
+  return keys;
+}
+
+function createFighter(scene, opts) {
+  const sprite = scene.physics.add.sprite(opts.spawnX, opts.spawnY, 'dude');
+  sprite.setTint(opts.tint);
+  sprite.setBounce(0);
+  sprite.setCollideWorldBounds(false);
+  sprite.body.setDragX(1600);
+  sprite.body.setMaxVelocity(560, 1000);
+  sprite.setDepth(10);
+  sprite.body.setSize(20, 40);
+  sprite.body.setOffset(6, 8);
+
+  return {
+    id: opts.id,
+    sprite,
+    tint: opts.tint,
+    keys: opts.keys,
+    facing: opts.facing,
+    percent: 0,
+    stocks: STOCKS,
+    throwReadyAt: 0,
+    hitstunUntil: 0,
+    invulnUntil: 0,
+    airJumpsLeft: 1,
+    downHeldSince: null,
+    dropping: false,
+    alive: true,
+    spawnX: opts.spawnX,
+    spawnY: opts.spawnY
+  };
+}
+
+function canLandOnSoft(fighterState, fighterSprite, platform) {
+  if (fighterState.dropping) {
+    console.log('canLandOnSoft: dropping=true, returning false');
+    return false;
+  }
+  if (fighterSprite.body.velocity.y < -10) return false;
+  return fighterSprite.body.bottom <= platform.body.top + 12;
+}
+
+function throwStar(scene, p, time) {
+  if (time < p.throwReadyAt) return;
+  p.throwReadyAt = time + THROW_COOLDOWN_MS;
+
+  const star = scene.starGroup.create(p.sprite.x + p.facing * 24, p.sprite.y - 2, 'star');
+  star.setTint(p.tint);
+  star.setDepth(5);
+  star.body.setAllowGravity(true);
+  star.body.setSize(14, 14);
+  star.setData('ownerId', p.id);
+
+  let vy = THROW_ARC;
+  if (Phaser.Input.Keyboard.JustDown(p.keys.up) || p.keys.up.isDown) vy += THROW_UP_BONUS;
+  if (Phaser.Input.Keyboard.JustDown(p.keys.down) || p.keys.down.isDown) vy += THROW_DOWN_BONUS;
+
+  star.setVelocity(p.facing * THROW_SPEED, vy);
+
+  scene.time.delayedCall(STAR_LIFETIME_MS, () => {
+    if (star.active) star.destroy();
+  });
+}
+
+function onStarHitPlayer(fighterSprite, star) {
+  const scene = fighterSprite.scene;
+  const victim = scene.players.find(p => p.sprite === fighterSprite);
+  const ownerId = star.getData('ownerId');
+
+  if (!star.active || !victim || !victim.alive) return;
+  if (ownerId === victim.id) return;
+
+  const time = scene.time.now;
+  if (time < victim.invulnUntil) return;
+
+  applyHit(scene, victim, star, time);
+  star.destroy();
+}
+
+function applyHit(scene, victim, star, time) {
+  victim.percent += STAR_DAMAGE;
+  victim.hitstunUntil = time + HITSTUN_MS;
+
+  let dirX = Math.sign(star.body.velocity.x);
+  if (dirX === 0) dirX = victim.sprite.x < GAME_W / 2 ? 1 : -1;
+
+  const kb = KNOCKBACK_BASE + victim.percent * KNOCKBACK_SCALE;
+  victim.sprite.setVelocity(dirX * kb, -Math.abs(kb) * 0.55);
+
+  victim.sprite.setTint(0xffffff);
+  scene.time.delayedCall(100, () => {
+    if (victim.alive && time >= victim.hitstunUntil) victim.sprite.setTint(victim.tint);
+  });
+
+  if (victim.percent >= 60) {
+    scene.cameras.main.shake(90, 0.007);
+  }
+}
+
+function checkBlastZones(scene) {
+  for (const p of scene.players) {
+    if (!p.alive) continue;
+    const s = p.sprite;
+    if (s.x < -BLAST_MARGIN || s.x > GAME_W + BLAST_MARGIN || s.y < -BLAST_MARGIN || s.y > GAME_H + BLAST_MARGIN) {
+      koFighter(scene, p);
+    }
+  }
+}
+
+function koFighter(scene, p) {
+  p.stocks -= 1;
+  scene.cameras.main.shake(150, 0.012);
+
+  scene.starGroup.getChildren().forEach(star => {
+    if (star.getData('ownerId') === p.id) star.destroy();
+  });
+
+  if (p.stocks <= 0) {
+    p.alive = false;
+    p.sprite.disableBody(true, true);
+    const other = scene.players.find(x => x !== p);
+    endMatch(scene, other.id);
+  } else {
+    respawnFighter(scene, p);
+  }
+}
+
+function respawnFighter(scene, p) {
+  const time = scene.time.now;
+  p.percent = 0;
+  p.airJumpsLeft = 1;
+  p.hitstunUntil = 0;
+  p.downHeldSince = null;
+  p.dropping = false;
+  p.invulnUntil = time + RESPAWN_INVULN_MS;
+  p.throwReadyAt = time + 250;
+
+  const towardCenter = p.spawnX < GAME_W / 2 ? 1 : -1;
+  p.facing = towardCenter;
+
+  p.sprite.enableBody(true, p.spawnX, p.spawnY - 50, true, true);
+  p.sprite.setVelocity(0, 0);
+  p.sprite.setTint(p.tint);
+  p.sprite.setAlpha(1);
+}
+
+function endMatch(scene, winnerId) {
+  scene.matchOver = true;
+  const winnerNum = winnerId === 1 ? 1 : 2;
+  scene.resultText.setText(`P${winnerNum} Wins!\nPress R to restart`).setVisible(true);
+
+  for (const p of scene.players) {
+    if (p.alive) p.sprite.setVelocity(0, 0);
+  }
+}
+
+function updateFighter(scene, p, time) {
+  if (!p.alive) return;
+
+  const sprite = p.sprite;
+  const body = sprite.body;
+  const keys = p.keys;
+
+  const grounded = body.blocked.down || body.touching.down;
+  if (grounded) p.airJumpsLeft = 1;
+
+  if (time < p.invulnUntil) {
+    sprite.setAlpha(0.4 + 0.35 * Math.sin(time / 35));
+  } else {
+    sprite.setAlpha(1);
+  }
+
+  if (time < p.hitstunUntil) {
+    sprite.anims.play('dude-turn', true);
+    return;
+  }
+
+  const leftDown = keys.left.isDown;
+  const rightDown = keys.right.isDown;
+
+  if (leftDown) {
+    body.setVelocityX(-MOVE_SPEED);
+    p.facing = -1;
+    sprite.anims.play('dude-left', true);
+  } else if (rightDown) {
+    body.setVelocityX(MOVE_SPEED);
+    p.facing = 1;
+    sprite.anims.play('dude-right', true);
+  } else {
+    sprite.anims.play('dude-turn', true);
+  }
+
+  const downHeld = keys.down.isDown;
+  if (grounded && downHeld && !p.dropping) {
+    if (p.downHeldSince === null) p.downHeldSince = time;
+    else if (time - p.downHeldSince >= DROP_HOLD_MS) {
+      p.dropping = true;
+      body.checkCollision.down = false;
+      if (body.velocity.y < 60) body.setVelocityY(60);
+    }
+  } else if (!downHeld) {
+    p.downHeldSince = null;
+    if (p.dropping) {
+      p.dropping = false;
+      body.checkCollision.down = true;
+    }
+  }
+
+  const upJust = Phaser.Input.Keyboard.JustDown(keys.up);
+  if (upJust) {
+    if (grounded) {
+      body.setVelocityY(JUMP_VELOCITY);
+    } else if (p.airJumpsLeft > 0) {
+      p.airJumpsLeft--;
+      body.setVelocityY(AIR_JUMP_VELOCITY);
+    }
+  }
+
+  if (Phaser.Input.Keyboard.JustDown(keys.throw)) {
+    throwStar(scene, p, time);
+  }
+}
+
+function updateHud(scene, time) {
+  for (const p of scene.players) {
+    const stocks = '●'.repeat(p.stocks) + '○'.repeat(Math.max(0, STOCKS - p.stocks));
+    const ready = time >= p.throwReadyAt ? '★' : '·';
+    const text = `P${p.id}  ${stocks}  ${Math.floor(p.percent)}%  ${ready}`;
+    if (p.id === 1) {
+      scene.hudText1.setText(text);
+    } else {
+      scene.hudText2.setText(text);
+    }
+  }
+}
+
+function create() {
+  createAnimations.call(this);
+  createStage.call(this);
+
+  this.physics.world.setBounds(-400, -400, GAME_W + 800, GAME_H + 800);
+
+  const p1Keys = bindKeys(this, { left: Phaser.Input.Keyboard.KeyCodes.A, right: Phaser.Input.Keyboard.KeyCodes.D, up: Phaser.Input.Keyboard.KeyCodes.W, down: Phaser.Input.Keyboard.KeyCodes.S, throw: Phaser.Input.Keyboard.KeyCodes.F });
+  const p2Keys = bindKeys(this, { left: Phaser.Input.Keyboard.KeyCodes.LEFT, right: Phaser.Input.Keyboard.KeyCodes.RIGHT, up: Phaser.Input.Keyboard.KeyCodes.UP, down: Phaser.Input.Keyboard.KeyCodes.DOWN, throw: Phaser.Input.Keyboard.KeyCodes.L });
+
+  this.players = [
+    createFighter(this, { id: 1, spawnX: 220, spawnY: 300, tint: 0x4499ff, facing: 1, keys: p1Keys }),
+    createFighter(this, { id: 2, spawnX: 580, spawnY: 300, tint: 0xff5555, facing: -1, keys: p2Keys })
+  ];
+
+  for (const p of this.players) {
+    this.physics.add.collider(p.sprite, this.hardPlatforms);
+    this.physics.add.collider(p.sprite, this.softPlatforms, null, (fighterSprite, platform) => canLandOnSoft(p, fighterSprite, platform), this);
+  }
+
+  this.starGroup = this.physics.add.group({ allowGravity: true });
+  this.physics.add.collider(this.starGroup, this.hardPlatforms, (star) => star.destroy());
+  for (const p of this.players) {
+    this.physics.add.overlap(p.sprite, this.starGroup, onStarHitPlayer, null, this);
+  }
+
+  this.hudText1 = this.add.text(16, 16, '', { font: '18px monospace', fill: '#fff', backgroundColor: 'rgba(0,0,0,0.5)', padding: { x: 8, y: 6 } }).setDepth(100).setScrollFactor(0);
+  this.hudText2 = this.add.text(GAME_W - 16, 16, '', { font: '18px monospace', fill: '#fff', backgroundColor: 'rgba(0,0,0,0.5)', padding: { x: 8, y: 6 }, align: 'right' }).setOrigin(1, 0).setDepth(100).setScrollFactor(0);
+  this.resultText = this.add.text(GAME_W / 2, GAME_H / 2, '', { font: '48px monospace', fill: '#fff', backgroundColor: 'rgba(0,0,0,0.7)', padding: { x: 24, y: 16 }, align: 'center' }).setOrigin(0.5).setDepth(200).setScrollFactor(0).setVisible(false);
+
+  const legend = 'P1: A/D move  W jump  S hold drop  F throw   |   P2: ←/→ move  ↑ jump  ↓ hold drop  L throw';
+  this.add.text(GAME_W / 2, GAME_H - 20, legend, { font: '12px monospace', fill: '#fff', backgroundColor: 'rgba(0,0,0,0.5)', padding: { x: 8, y: 4 } }).setOrigin(0.5, 1).setDepth(100).setScrollFactor(0);
+
+  this.matchOver = false;
+  this.restartKey = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.R);
+}
+
+function update(time, delta) {
+  if (this.matchOver) {
+    if (Phaser.Input.Keyboard.JustDown(this.restartKey)) this.scene.restart();
+    return;
+  }
+
+  for (const p of this.players) {
+    updateFighter(this, p, time);
+  }
+
+  checkBlastZones(this);
+  updateHud(this, time);
+}
+  </script>
+</body>
+</html>
